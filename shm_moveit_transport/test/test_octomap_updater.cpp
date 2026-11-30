@@ -59,10 +59,11 @@ TEST_F(OctomapUpdater, MatchesMoveItRaycastingAndRobotFiltering)
   ASSERT_TRUE(
     until(
       [&]() {
-        return shm_pub->metadata_publisher()->get_subscription_count() > 0 &&
-               normal_pub->get_subscription_count() > 0 &&
-               filtered_sub.subscription()->get_publisher_count() > 0 &&
-               normal_sub->get_publisher_count() > 0;
+        const bool shm_ready = shm_pub->metadata_publisher()->get_subscription_count() > 0;
+        const bool normal_ready = normal_pub->get_subscription_count() > 0;
+        const bool filtered_ready = filtered_sub.subscription()->get_publisher_count() > 0;
+        const bool normal_filtered_ready = normal_sub->get_publisher_count() > 0;
+        return shm_ready && normal_ready && filtered_ready && normal_filtered_ready;
       }));
   const auto nan = std::numeric_limits<float>::quiet_NaN();
   auto cloud = makeCloud(
@@ -119,9 +120,10 @@ TEST_F(OctomapUpdater, OrganizedSubsamplingMatchesMoveIt)
   ASSERT_TRUE(
     until(
       [&]() {
-        return shm_pub->metadata_publisher()->get_subscription_count() > 0 &&
-               normal_pub->get_subscription_count() > 0 &&
-               sub.subscription()->get_publisher_count() > 0;
+        const bool shm_ready = shm_pub->metadata_publisher()->get_subscription_count() > 0;
+        const bool normal_ready = normal_pub->get_subscription_count() > 0;
+        const bool filtered_ready = sub.subscription()->get_publisher_count() > 0;
+        return shm_ready && normal_ready && filtered_ready;
       }));
   std::vector<std::array<float, 3>> points;
   for (int i = 0; i < 9; ++i) {
@@ -171,8 +173,9 @@ TEST_F(OctomapUpdater, FilteredOutputUsesShmAndResizes)
   ASSERT_TRUE(
     until(
       [&]() {
-        return pub->metadata_publisher()->get_subscription_count() > 0 &&
-               sub.subscription()->get_publisher_count() > 0;
+        const bool input_ready = pub->metadata_publisher()->get_subscription_count() > 0;
+        const bool output_ready = sub.subscription()->get_publisher_count() > 0;
+        return input_ready && output_ready;
       }));
   auto first = makeCloud({{std::numeric_limits<float>::quiet_NaN(), 0, 0}});
   first.header.stamp = producer->now();
@@ -216,8 +219,9 @@ TEST_F(OctomapUpdater, OrganizedOutputPreservesAttributesAndDefaultsToOneSlot)
   ASSERT_TRUE(
     until(
       [&]() {
-        return pub->metadata_publisher()->get_subscription_count() > 0 &&
-               sub.subscription()->get_publisher_count() > 0;
+        const bool input_ready = pub->metadata_publisher()->get_subscription_count() > 0;
+        const bool output_ready = sub.subscription()->get_publisher_count() > 0;
+        return input_ready && output_ready;
       }));
   const auto nan = std::numeric_limits<float>::quiet_NaN();
   auto cloud = makeCloud(
