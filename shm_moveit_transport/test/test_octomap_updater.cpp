@@ -1,0 +1,293 @@
+// Copyright 2026 Maik Knof
+// SPDX-License-Identifier: Apache-2.0
+
+#include "test_support.hpp"
+
+#include <limits>
+#if __has_include(<tf2_ros/static_transform_broadcaster.hpp>)
+#include <tf2_ros/static_transform_broadcaster.hpp>
+#else
+#include <tf2_ros/static_transform_broadcaster.h>
+#endif
+
+namespace shm_moveit_transport_test
+{
+
+TEST_F(OctomapUpdater, LoadsFromTheMoveItSensorConfiguration)
+{
+  auto & harness = make({}, true, true);
+  harness.monitor->startMonitor();
+  auto pub = publisher(harness);
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() > 0;}));
+  auto cloud = makeCloud({{1.0F, 0, 0}});
+  cloud.header.stamp = producer->now();
+  ASSERT_TRUE(pub->publish(cloud));
+  ASSERT_TRUE(until([&]() {return harness.updates == 1;}));
+  EXPECT_TRUE(harness.occupied(1.0));
+  const auto topics = producer->get_topic_names_and_types();
+  EXPECT_EQ(topics.count(producer->get_node_topics_interface()->resolve_topic_name(harness.input)),
+      0U);
+}
+
+TEST_F(OctomapUpdater, MatchesMoveItRaycastingAndRobotFiltering)
+{
+  Config config;
+  config.padding = 0.05;
+  config.scale = 1.5;
+  auto & shm = make(config);
+  auto & standard = make(config, false);
+  shapes::ShapeConstPtr sphere = std::make_shared<shapes::Sphere>(0.2);
+  for (auto * harness : {&shm, &standard}) {
+    const auto handle = harness->monitor->excludeShape(sphere);
+    ASSERT_NE(handle, 0U);
+    auto transform = Eigen::Isometry3d::Identity();
+    transform.translation().x() = 1.0;
+    harness->transforms.emplace(handle, transform);
+    harness->monitor->startMonitor();
+  }
+  std::unique_ptr<Cloud> shm_filtered;
+  Cloud::ConstSharedPtr normal_filtered;
+  shm_sensor_transport::ShmPointCloud2Subscriber filtered_sub(
+    producer.get(), shm.output,
+    [&](std::unique_ptr<Cloud> cloud, const auto &) {shm_filtered = std::move(cloud);});
+  auto normal_sub = producer->create_subscription<Cloud>(standard.output, rclcpp::SensorDataQoS(),
+      [&](Cloud::ConstSharedPtr cloud) {normal_filtered = std::move(cloud);});
+  auto shm_pub = publisher(shm);
+  auto normal_pub = producer->create_publisher<Cloud>(standard.input, rclcpp::SensorDataQoS());
+  ASSERT_TRUE(until([&]() {
+      return shm_pub->metadata_publisher()->get_subscription_count() > 0 &&
+             normal_pub->get_subscription_count() > 0 &&
+             filtered_sub.subscription()->get_publisher_count() > 0 &&
+             normal_sub->get_publisher_count() > 0;
+  }));
+  const auto nan = std::numeric_limits<float>::quiet_NaN();
+  auto cloud = makeCloud({{0.3F, 0, 0}, {1.0F, 0, 0}, {1.3F, 0, 0},
+        {2.0F, 0, 0}, {4.0F, 0, 0}, {nan, 0, 0}});
+  cloud.header.stamp = producer->now();
+  ASSERT_TRUE(shm_pub->publish(cloud));
+  normal_pub->publish(cloud);
+  ASSERT_TRUE(until([&]() {return shm_filtered && normal_filtered;}));
+  EXPECT_EQ(shm.snapshot(), standard.snapshot());
+  EXPECT_EQ(shm_filtered->data, normal_filtered->data);
+  EXPECT_EQ(shm_filtered->header, cloud.header);
+  EXPECT_EQ(shm_filtered->width, 2U);
+  EXPECT_FALSE(shm.occupied(1.0));
+  EXPECT_TRUE(shm.occupied(2.0));
+  EXPECT_FALSE(shm.occupied(4.0));
+  for (auto * harness : {&shm, &standard}) {
+    harness->monitor->forgetShape(harness->transforms.begin()->first);
+  }
+  shm_filtered.reset();
+  normal_filtered.reset();
+  ASSERT_TRUE(shm_pub->publish(cloud));
+  normal_pub->publish(cloud);
+  ASSERT_TRUE(until([&]() {return shm_filtered && normal_filtered;}));
+  EXPECT_EQ(shm.snapshot(), standard.snapshot());
+  EXPECT_EQ(shm_filtered->data, normal_filtered->data);
+  EXPECT_GE(shm_filtered->width, 4U);
+}
+
+TEST_F(OctomapUpdater, OrganizedSubsamplingMatchesMoveIt)
+{
+  Config config;
+  config.subsample = 2;
+  auto & shm = make(config);
+  auto & standard = make(config, false);
+  shm.monitor->startMonitor();
+  standard.monitor->startMonitor();
+  std::unique_ptr<Cloud> filtered;
+  shm_sensor_transport::ShmPointCloud2Subscriber sub(
+    producer.get(), shm.output,
+    [&](std::unique_ptr<Cloud> cloud, const auto &) {filtered = std::move(cloud);});
+  auto shm_pub = publisher(shm);
+  auto normal_pub = producer->create_publisher<Cloud>(standard.input, rclcpp::SensorDataQoS());
+  ASSERT_TRUE(until([&]() {
+      return shm_pub->metadata_publisher()->get_subscription_count() > 0 &&
+             normal_pub->get_subscription_count() > 0 &&
+             sub.subscription()->get_publisher_count() > 0;
+  }));
+  std::vector<std::array<float, 3>> points;
+  for (int i = 0; i < 9; ++i) {
+    points.push_back({1.0F, static_cast<float>(i) / 10.0F, 0.0F});
+  }
+  auto cloud = makeCloud(points);
+  cloud.width = 3;
+  cloud.height = 3;
+  cloud.row_step = 3 * cloud.point_step;
+  cloud.header.stamp = producer->now();
+  ASSERT_TRUE(shm_pub->publish(cloud));
+  normal_pub->publish(cloud);
+  ASSERT_TRUE(until([&]() {return filtered && standard.updates == 1;}));
+  EXPECT_EQ(shm.snapshot(), standard.snapshot());
+  EXPECT_EQ(filtered->width, 4U);
+}
+
+TEST_F(OctomapUpdater, FilteredOutputUsesShmAndResizes)
+{
+  Config config;
+  config.prefix = "debug";
+  auto & harness = make(config);
+  harness.monitor->startMonitor();
+  std::vector<std::unique_ptr<Cloud>> received;
+  shm_sensor_transport::ShmPointCloud2Subscriber sub(
+    producer.get(), harness.output,
+    [&](std::unique_ptr<Cloud> cloud, const auto &) {received.push_back(std::move(cloud));});
+  auto pub = publisher(harness);
+  ASSERT_TRUE(until([&]() {
+      return pub->metadata_publisher()->get_subscription_count() > 0 &&
+             sub.subscription()->get_publisher_count() > 0;
+  }));
+  auto first = makeCloud({{std::numeric_limits<float>::quiet_NaN(), 0, 0}});
+  first.header.stamp = producer->now();
+  ASSERT_TRUE(pub->publish(first));
+  ASSERT_TRUE(until([&]() {return received.size() == 1;}));
+  auto larger = makeCloud(std::vector<std::array<float, 3>>(100, {2.0F, 0, 0}));
+  larger.header.stamp = producer->now();
+  ASSERT_TRUE(pub->publish(larger));
+  ASSERT_TRUE(until([&]() {return received.size() == 2;}));
+  EXPECT_EQ(received[0]->width, 0U);
+  EXPECT_EQ(received[1]->width, 100U);
+  EXPECT_EQ(received[1]->header, larger.header);
+  EXPECT_EQ(producer->get_topic_names_and_types().count(
+      producer->get_node_topics_interface()->resolve_topic_name(harness.output)), 0U);
+}
+
+TEST_F(OctomapUpdater, EmptyFilteredTopicCreatesNoOutputPublisher)
+{
+  Config config;
+  config.filtered = false;
+  auto & harness = make(config);
+  harness.monitor->startMonitor();
+  auto pub = publisher(harness);
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() > 0;}));
+  ASSERT_TRUE(pub->publish(makeCloud({{1.0F, 0, 0}})));
+  ASSERT_TRUE(until([&]() {return harness.updates == 1;}));
+  EXPECT_TRUE(producer->get_publishers_info_by_topic(harness.output + "/_shm").empty());
+}
+
+TEST_F(OctomapUpdater, QueuedTfCloudOwnsItsBytesAfterTheRingSlotIsOverwritten)
+{
+  Config config;
+  config.rate = 0.01;
+  auto & harness = make(config);
+  harness.monitor->startMonitor();
+  auto pub = publisher(harness, 1);
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() > 0;}));
+  auto first = makeCloud({{1.0F, 0, 0}});
+  first.header.frame_id = "delayed_camera";
+  first.header.stamp = producer->now();
+  ASSERT_TRUE(pub->publish(first));
+  pump();
+  EXPECT_EQ(harness.updates, 0);
+  auto overwrite = makeCloud({{2.0F, 0, 0}});
+  overwrite.header = first.header;
+  ASSERT_TRUE(pub->publish(overwrite));
+  pump();
+  tf2_ros::StaticTransformBroadcaster broadcaster(producer);
+  geometry_msgs::msg::TransformStamped tf;
+  tf.header.frame_id = "map";
+  tf.child_frame_id = first.header.frame_id;
+  tf.transform.rotation.w = 1;
+  tf.transform.translation.x = 0.5;
+  broadcaster.sendTransform(tf);
+  ASSERT_TRUE(until([&]() {return harness.updates == 1;}));
+  EXPECT_TRUE(harness.occupied(1.5));
+  EXPECT_FALSE(harness.occupied(2.5));
+}
+
+TEST_F(OctomapUpdater, StopAndRestartResetTheBuiltInSubscriberRateLimit)
+{
+  Config config;
+  config.rate = 0.01;
+  auto & harness = make(config);
+  harness.monitor->startMonitor();
+  harness.monitor->startMonitor();
+  auto pub = publisher(harness);
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() == 1;}));
+  ASSERT_TRUE(pub->publish(makeCloud({{1.0F, 0, 0}})));
+  ASSERT_TRUE(until([&]() {return harness.updates == 1;}));
+  ASSERT_TRUE(pub->publish(makeCloud({{2.0F, 0, 0}})));
+  pump();
+  EXPECT_EQ(harness.updates, 1);
+  harness.monitor->stopMonitor();
+  harness.monitor->stopMonitor();
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() == 0;}));
+  ASSERT_TRUE(pub->publish(makeCloud({{2.0F, 0, 0}})));
+  pump();
+  EXPECT_EQ(harness.updates, 1);
+  harness.monitor->startMonitor();
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() == 1;}));
+  ASSERT_TRUE(pub->publish(makeCloud({{2.0F, 0, 0}})));
+  ASSERT_TRUE(until([&]() {return harness.updates == 2;}));
+  EXPECT_TRUE(harness.occupied(2.0));
+}
+
+TEST_F(OctomapUpdater, InvalidConfigurationIsRejected)
+{
+  auto & harness = make();
+  harness.node->set_parameter(rclcpp::Parameter("cloud.point_subsample", 0));
+  EXPECT_FALSE(harness.updater->setParams("cloud"));
+  harness.node->set_parameter(rclcpp::Parameter("cloud.point_subsample", 1));
+  harness.node->set_parameter(rclcpp::Parameter("cloud.max_range", -1.0));
+  EXPECT_FALSE(harness.updater->setParams("cloud"));
+  harness.node->set_parameter(rclcpp::Parameter("cloud.max_range", 3.0));
+  harness.node->set_parameter(rclcpp::Parameter("cloud.filtered_cloud_topic", harness.input));
+  EXPECT_FALSE(harness.updater->setParams("cloud"));
+  harness.node->set_parameter(rclcpp::Parameter("cloud.filtered_cloud_topic", ""));
+  harness.node->undeclare_parameter("cloud.max_range");
+  EXPECT_FALSE(harness.updater->setParams("cloud"));
+}
+
+TEST_F(OctomapUpdater, MalformedCloudIsDroppedAndTheNextCloudIsProcessed)
+{
+  auto & harness = make();
+  harness.monitor->startMonitor();
+  auto pub = publisher(harness);
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() > 0;}));
+  auto malformed = makeCloud({{1.0F, 0, 0}});
+  malformed.fields.clear();
+  ASSERT_TRUE(pub->publish(malformed));
+  pump();
+  EXPECT_EQ(harness.updates, 0);
+  malformed = makeCloud({{1.0F, 0, 0}});
+  malformed.data.clear();
+  ASSERT_TRUE(pub->publish(malformed));
+  pump();
+  EXPECT_EQ(harness.updates, 0);
+  ASSERT_TRUE(pub->publish(makeCloud({{2.0F, 0, 0}})));
+  ASSERT_TRUE(until([&]() {return harness.updates == 1;}));
+}
+
+TEST_F(OctomapUpdater, MissingRobotTransformsDoNotModifyTheMap)
+{
+  auto & harness = make();
+  harness.cache_ok = false;
+  harness.monitor->startMonitor();
+  auto pub = publisher(harness);
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() > 0;}));
+  ASSERT_TRUE(pub->publish(makeCloud({{1.0F, 0, 0}})));
+  pump();
+  EXPECT_EQ(harness.updates, 0);
+  EXPECT_TRUE(harness.snapshot().empty());
+  harness.cache_ok = true;
+  ASSERT_TRUE(pub->publish(makeCloud({{1.0F, 0, 0}})));
+  ASSERT_TRUE(until([&]() {return harness.updates == 1;}));
+}
+
+TEST_F(OctomapUpdater, FirstCloudSelectsAnUnspecifiedMapFrame)
+{
+  Config config;
+  config.frame.clear();
+  auto & harness = make(config);
+  harness.monitor->startMonitor();
+  auto pub = publisher(harness);
+  ASSERT_TRUE(until([&]() {return pub->metadata_publisher()->get_subscription_count() > 0;}));
+  auto cloud = makeCloud({{1.0F, 0, 0}});
+  cloud.header.frame_id = "first_camera";
+  ASSERT_TRUE(pub->publish(cloud));
+  ASSERT_TRUE(until([&]() {return harness.updates == 1;}));
+  EXPECT_EQ(harness.monitor->getMapFrame(), "first_camera");
+  EXPECT_TRUE(harness.occupied(1.0));
+}
+
+}  // namespace shm_moveit_transport_test

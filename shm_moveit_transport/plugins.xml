@@ -1,0 +1,7 @@
+<library path="shm_moveit_transport">
+  <class name="shm_moveit_transport/PointCloudOctomapUpdater"
+         type="shm_moveit_transport::PointCloudOctomapUpdater"
+         base_class_type="occupancy_map_monitor::OccupancyMapUpdater">
+    <description>MoveIt OctoMap updater with shared-memory point-cloud input and filtered output.</description>
+  </class>
+</library>

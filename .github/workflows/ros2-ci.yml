@@ -1,0 +1,55 @@
+name: Build and run ROS 2 tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        rosdistro: [humble, jazzy, lyrical]
+    runs-on: ubuntu-latest
+    container:
+      image: ros:${{ matrix.rosdistro }}-ros-base
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          path: src/ros2_shm_moveit_transport
+
+      - name: Install dependencies
+        run: |
+          mkdir -p /root/ros2_ws
+          ln -s "${GITHUB_WORKSPACE}/src" /root/ros2_ws/src
+          apt-get update
+          rosdep update
+          rosdep install --from-paths /root/ros2_ws/src -riy --rosdistro ${{ matrix.rosdistro }}
+
+      - name: Build
+        working-directory: /root/ros2_ws
+        run: |
+          source /opt/ros/${{ matrix.rosdistro }}/setup.bash
+          export CMAKE_BUILD_PARALLEL_LEVEL=4 MAKEFLAGS=-j4
+          colcon build --base-paths /root/ros2_ws/src --event-handlers console_direct+ --cmake-args -DCMAKE_BUILD_TYPE=Release --executor sequential
+
+      - name: Test
+        working-directory: /root/ros2_ws
+        run: |
+          source /opt/ros/${{ matrix.rosdistro }}/setup.bash
+          colcon test --base-paths /root/ros2_ws/src --event-handlers console_direct+
+
+      - name: Check test results
+        if: always()
+        working-directory: /root/ros2_ws
+        run: colcon test-result --verbose

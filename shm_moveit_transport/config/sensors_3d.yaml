@@ -1,0 +1,12 @@
+sensors:
+  - depth_camera
+
+depth_camera:
+  sensor_plugin: shm_moveit_transport/PointCloudOctomapUpdater
+  point_cloud_topic: /camera/depth/points
+  max_range: 5.0
+  point_subsample: 1
+  padding_offset: 0.03
+  padding_scale: 1.0
+  max_update_rate: 10.0
+  filtered_cloud_topic: /camera/depth/filtered_points
