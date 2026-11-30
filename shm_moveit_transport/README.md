@@ -24,6 +24,7 @@ depth_camera:
   padding_scale: 1.0
   max_update_rate: 10.0
   filtered_cloud_topic: filtered_points
+  filtered_cloud_slot_count: 1
   ns: perception
 ```
 
@@ -39,11 +40,12 @@ The OctoMap frame and resolution remain MoveIt monitor settings, commonly
 | `padding_scale` | Scale factor for excluded shapes. |
 | `max_update_rate` | Maximum delivered cloud rate in Hz. `0` disables throttling. Uses the SHM subscriber's steady-clock rate limiter. |
 | `filtered_cloud_topic` | Base topic for filtered SHM output. An empty string disables output. |
+| `filtered_cloud_slot_count` | Positive number of slots in the filtered-output ring. Optional; defaults to `1`. |
 | `ns` | Optional prefix for the filtered output topic, matching MoveIt's updater convention. Does not prefix the input topic. |
 
 Provide the seven cloud-processing parameters explicitly, as in the example.
-`ns` is optional and defaults to an empty string. Input and output base topics
-must resolve to different topics.
+`ns` is optional and defaults to an empty string. `filtered_cloud_slot_count`
+defaults to `1`. Input and output base topics must resolve to different topics.
 
 ## Publishing point clouds
 
@@ -81,12 +83,15 @@ auto subscriber = std::make_unique<shm_sensor_transport::ShmPointCloud2Subscribe
   });
 ```
 
-Filtered clouds contain sampled, finite points outside excluded shapes, in the
-input cloud's frame and with its original timestamp. Range clipping uses MoveIt's
-`ShapeMask`; when no exclusion shapes are registered, its empty-shape path skips
-range clipping. Only XYZ fields are retained, following MoveIt's filtered-cloud
-convention. The output allocation grows automatically when a larger filtered cloud
-arrives.
+Filtered output preserves the input `width`, `height`, fields, strides, timestamp,
+frame, and payload byte count. Robot-filtered, range-clipped, non-finite, and
+subsampled points have all three XYZ values set to NaN. Other fields, including
+RGB and intensity, retain their input values. The cloud has `is_dense: false`.
+
+Range clipping uses MoveIt's `ShapeMask`; when no exclusion shapes are registered,
+its empty-shape path skips range clipping. The output allocation grows automatically
+if a larger input layout arrives. With a fixed input layout, each output uses the
+same payload size.
 
 The sensor repository's **SHM PointCloud2** RViz display can display this output.
 
@@ -99,8 +104,9 @@ subsequent ring-buffer writes cannot modify a queued cloud.
 
 Input metadata uses sensor-data QoS and accepts best-effort or reliable producers.
 Output metadata uses the sensor adapter's reliable, volatile QoS, compatible with
-its default subscriber. The filtered-output ring has eight slots and grows when
-needed. No additional transport parameters are required.
+its default subscriber. The filtered-output ring has one slot by default;
+`filtered_cloud_slot_count` selects a larger ring when readers need more retention.
+Its slot capacity grows when a larger input cloud arrives.
 
 The publisher and MoveIt process must access the same shared-memory namespace.
 The producer chooses its ring-buffer capacity. An overwritten snapshot is dropped;

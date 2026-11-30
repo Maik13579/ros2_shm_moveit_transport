@@ -73,6 +73,7 @@ private:
   double max_range_{0.0};
   double max_update_rate_{0.0};
   unsigned int point_subsample_{1};
+  int filtered_cloud_slot_count_{1};
   std::vector<int> mask_;
   octomap::KeyRay key_ray_;
 };

@@ -39,6 +39,7 @@
 #include "shm_moveit_transport/pointcloud_octomap_updater.hpp"
 
 #include <cmath>
+#include <limits>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #if __has_include(<moveit/occupancy_map_monitor/occupancy_map_monitor.hpp>)
@@ -72,13 +73,16 @@ void PointCloudOctomapUpdater::cloudMsgCallback(
   } else {
     if (tf_buffer_) {
       try {
-        tf2::fromMsg(tf_buffer_->lookupTransform(monitor_->getMapFrame(),
+        tf2::fromMsg(
+          tf_buffer_->lookupTransform(
+            monitor_->getMapFrame(),
             cloud_msg->header.frame_id,
-                                                 cloud_msg->header.stamp),
-                     map_h_sensor);
+            cloud_msg->header.stamp),
+          map_h_sensor);
       } catch (tf2::TransformException & ex) {
-        RCLCPP_ERROR_STREAM(logger_,
-            "Transform error of sensor data: " << ex.what() << "; quitting callback");
+        RCLCPP_ERROR_STREAM(
+          logger_,
+          "Transform error of sensor data: " << ex.what() << "; quitting callback");
         return;
       }
     } else {
@@ -103,29 +107,27 @@ void PointCloudOctomapUpdater::cloudMsgCallback(
   octomap::KeySet free_cells, occupied_cells, model_cells, clip_cells;
   std::unique_ptr<sensor_msgs::msg::PointCloud2> filtered_cloud;
 
-  // We only use these iterators if we are creating a filtered_cloud for
-  // publishing. We cannot default construct these, so we use unique_ptr's
-  // to defer construction
-  std::unique_ptr<sensor_msgs::PointCloud2Iterator<float>> iter_filtered_x;
-  std::unique_ptr<sensor_msgs::PointCloud2Iterator<float>> iter_filtered_y;
-  std::unique_ptr<sensor_msgs::PointCloud2Iterator<float>> iter_filtered_z;
-
-  if (!filtered_cloud_topic_.empty()) {
-    filtered_cloud = std::make_unique<sensor_msgs::msg::PointCloud2>();
-    filtered_cloud->header = cloud_msg->header;
-    sensor_msgs::PointCloud2Modifier pcd_modifier(*filtered_cloud);
-    pcd_modifier.setPointCloud2FieldsByString(1, "xyz");
-    pcd_modifier.resize(cloud_msg->width * cloud_msg->height);
-
-    // we have created a filtered_out, so we can create the iterators now
-    iter_filtered_x = std::make_unique<sensor_msgs::PointCloud2Iterator<float>>(*filtered_cloud,
-        "x");
-    iter_filtered_y = std::make_unique<sensor_msgs::PointCloud2Iterator<float>>(*filtered_cloud,
-        "y");
-    iter_filtered_z = std::make_unique<sensor_msgs::PointCloud2Iterator<float>>(*filtered_cloud,
-        "z");
+  if (filtered_cloud_publisher_) {
+    // Preserve the complete input layout and attributes. Only rejected or
+    // subsampled XYZ values change, so organized pixel indices stay stable.
+    filtered_cloud = std::make_unique<sensor_msgs::msg::PointCloud2>(*cloud_msg);
+    filtered_cloud->is_dense = false;
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    sensor_msgs::PointCloud2Iterator<float> xyz(*filtered_cloud, "x");
+    for (unsigned int row = 0; row < cloud_msg->height; ++row) {
+      for (unsigned int col = 0; col < cloud_msg->width; ++col, ++xyz) {
+        const auto index = static_cast<std::size_t>(row) * cloud_msg->width + col;
+        if (row % point_subsample_ != 0 || col % point_subsample_ != 0 ||
+          mask_[index] != point_containment_filter::ShapeMask::OUTSIDE ||
+          !std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]))
+        {
+          xyz[0] = nan;
+          xyz[1] = nan;
+          xyz[2] = nan;
+        }
+      }
+    }
   }
-  size_t filtered_cloud_size = 0;
 
   tree_->lockRead();
 
@@ -151,29 +153,26 @@ void PointCloudOctomapUpdater::cloudMsgCallback(
           if (mask_[row_c + col] == point_containment_filter::ShapeMask::INSIDE) {
             // transform to map frame
             tf2::Vector3 point_tf = map_h_sensor * tf2::Vector3(pt_iter[0], pt_iter[1], pt_iter[2]);
-            model_cells.insert(tree_->coordToKey(point_tf.getX(), point_tf.getY(),
+            model_cells.insert(
+              tree_->coordToKey(
+                point_tf.getX(), point_tf.getY(),
                 point_tf.getZ()));
           } else if (mask_[row_c + col] == point_containment_filter::ShapeMask::CLIP) {
             tf2::Vector3 clipped_point_tf =
-              map_h_sensor * (tf2::Vector3(pt_iter[0], pt_iter[1],
+              map_h_sensor * (tf2::Vector3(
+                pt_iter[0], pt_iter[1],
                 pt_iter[2]).normalize() * max_range_);
             clip_cells.insert(
-                tree_->coordToKey(clipped_point_tf.getX(), clipped_point_tf.getY(),
+              tree_->coordToKey(
+                clipped_point_tf.getX(), clipped_point_tf.getY(),
                 clipped_point_tf.getZ()));
           } else {
             tf2::Vector3 point_tf = map_h_sensor * tf2::Vector3(pt_iter[0], pt_iter[1], pt_iter[2]);
-            occupied_cells.insert(tree_->coordToKey(point_tf.getX(), point_tf.getY(),
+            occupied_cells.insert(
+              tree_->coordToKey(
+                point_tf.getX(), point_tf.getY(),
                 point_tf.getZ()));
-            // build list of valid points if we want to publish them
-            if (filtered_cloud) {
-              **iter_filtered_x = pt_iter[0];
-              **iter_filtered_y = pt_iter[1];
-              **iter_filtered_z = pt_iter[2];
-              ++filtered_cloud_size;
-              ++*iter_filtered_x;
-              ++*iter_filtered_y;
-              ++*iter_filtered_z;
-            }
+
           }
         }
       }
@@ -239,13 +238,12 @@ void PointCloudOctomapUpdater::cloudMsgCallback(
     RCLCPP_ERROR(logger_, "Internal error while updating octree");
   }
   tree_->unlockWrite();
-  RCLCPP_DEBUG(logger_, "Processed point cloud in %lf ms",
+  RCLCPP_DEBUG(
+    logger_, "Processed point cloud in %lf ms",
     (node_->now() - start).seconds() * 1000.0);
   tree_->triggerUpdateCallback();
 
   if (filtered_cloud) {
-    sensor_msgs::PointCloud2Modifier pcd_modifier(*filtered_cloud);
-    pcd_modifier.resize(filtered_cloud_size);
     filtered_cloud_publisher_->publish(*filtered_cloud);
   }
 }

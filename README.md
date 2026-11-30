@@ -23,6 +23,7 @@ depth_camera:
   padding_scale: 1.0
   max_update_rate: 10.0
   filtered_cloud_topic: /camera/depth/filtered_points
+  filtered_cloud_slot_count: 1
 ```
 
 See the [package README](shm_moveit_transport/README.md) for parameter details and

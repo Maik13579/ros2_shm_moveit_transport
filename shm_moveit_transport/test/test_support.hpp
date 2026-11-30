@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <memory>
@@ -42,6 +43,7 @@ struct Config
   double scale{1.0};
   int subsample{1};
   bool filtered{true};
+  int output_slots{0};
   std::string prefix;
   std::string frame{"map"};
 };
@@ -63,6 +65,18 @@ inline Cloud makeCloud(const std::vector<std::array<float, 3>> & points)
   return cloud;
 }
 
+inline std::vector<std::array<float, 3>> finitePoints(const Cloud & cloud)
+{
+  std::vector<std::array<float, 3>> result;
+  sensor_msgs::PointCloud2ConstIterator<float> xyz(cloud, "x");
+  for (std::size_t i = 0; i < static_cast<std::size_t>(cloud.width) * cloud.height; ++i, ++xyz) {
+    if (std::isfinite(xyz[0]) && std::isfinite(xyz[1]) && std::isfinite(xyz[2])) {
+      result.push_back({xyz[0], xyz[1], xyz[2]});
+    }
+  }
+  return result;
+}
+
 struct Harness
 {
   Harness(Loader & loader, int id, const Config & config, bool shm = true, bool automatic = false)
@@ -73,9 +87,11 @@ struct Harness
       "occupancy_map_monitor/PointCloudOctomapUpdater";
     rclcpp::NodeOptions options;
     options.automatically_declare_parameters_from_overrides(true);
-    options.parameter_overrides({
-        rclcpp::Parameter("sensors", automatic ? std::vector<std::string>{"cloud"} :
-      std::vector<std::string>{}),
+    options.parameter_overrides(
+      {
+        rclcpp::Parameter(
+          "sensors", automatic ? std::vector<std::string>{"cloud"} :
+          std::vector<std::string>{}),
         rclcpp::Parameter("octomap_frame", config.frame),
         rclcpp::Parameter("cloud.sensor_plugin", plugin),
         rclcpp::Parameter("cloud.point_cloud_topic", input),
@@ -86,8 +102,12 @@ struct Harness
         rclcpp::Parameter("cloud.point_subsample", config.subsample),
         rclcpp::Parameter("cloud.max_update_rate", config.rate),
         rclcpp::Parameter("cloud.ns", config.prefix)});
-    node = std::make_shared<rclcpp::Node>("updater_" + std::to_string(id), "/shm_moveit_test",
-        options);
+    node = std::make_shared<rclcpp::Node>(
+      "updater_" + std::to_string(id), "/shm_moveit_test",
+      options);
+    if (config.output_slots != 0) {
+      node->declare_parameter("cloud.filtered_cloud_slot_count", config.output_slots);
+    }
     auto buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
     monitor = std::make_unique<Monitor>(node, buffer, config.frame, 0.1);
     if (!automatic) {
@@ -153,8 +173,9 @@ protected:
   void TearDown() override
   {
     for (auto & harness : harnesses) {
-      harness->monitor->stopMonitor();
+      // Detach while callback groups are still alive (including stock plugins).
       executor.remove_node(harness->node);
+      harness->monitor->stopMonitor();
     }
     harnesses.clear();
     executor.remove_node(producer);

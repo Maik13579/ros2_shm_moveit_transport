@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -26,6 +27,21 @@
 
 namespace shm_moveit_transport
 {
+namespace
+{
+template<typename T>
+bool readRequired(
+  rclcpp::Node & node, const std::string & prefix, const std::string & key,
+  T & value)
+{
+  if (node.get_parameter(prefix + "." + key, value)) {
+    return true;
+  }
+  RCLCPP_ERROR(node.get_logger(), "Missing parameter '%s.%s'", prefix.c_str(), key.c_str());
+  return false;
+}
+}  // namespace
+
 
 PointCloudOctomapUpdater::PointCloudOctomapUpdater()
 : OccupancyMapUpdater("ShmPointCloudUpdater"),
@@ -45,6 +61,7 @@ bool PointCloudOctomapUpdater::initialize(const rclcpp::Node::SharedPtr & node)
     return false;
   }
   node_ = node;
+  callback_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
 #if RCLCPP_VERSION_GTE(29, 6, 0)
   auto timer = std::make_shared<tf2_ros::CreateTimerROS>(*node_);
@@ -53,6 +70,9 @@ bool PointCloudOctomapUpdater::initialize(const rclcpp::Node::SharedPtr & node)
     node_->get_node_base_interface(), node_->get_node_timers_interface());
 #endif
   tf_buffer_->setCreateTimerInterface(timer);
+  // TF and cloud delivery use the existing node executor. MessageFilter waits
+  // asynchronously, so a separate TF spin thread is unnecessary.
+  tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_, node_, false);
   shape_mask_ = std::make_unique<point_containment_filter::ShapeMask>();
   shape_mask_->setTransformCallback(
     [this](occupancy_map_monitor::ShapeHandle shape, Eigen::Isometry3d & tf) {
@@ -63,29 +83,31 @@ bool PointCloudOctomapUpdater::initialize(const rclcpp::Node::SharedPtr & node)
 
 bool PointCloudOctomapUpdater::setParams(const std::string & name_space)
 {
-  configured_ = false;
   if (!node_ || active_) {
     return false;
   }
-  auto read = [this, &name_space](const std::string & key, auto & value) {
-      if (node_->get_parameter(name_space + "." + key, value)) {
-        return true;
-      }
-      RCLCPP_ERROR(logger_, "Missing parameter '%s.%s'", name_space.c_str(), key.c_str());
-      return false;
-    };
+  configured_ = false;
   std::int64_t subsample = 1;
+  std::int64_t output_slots = 1;
+  node_->get_parameter_or(name_space + ".filtered_cloud_slot_count", output_slots, std::int64_t{1});
   node_->get_parameter_or(name_space + ".ns", ns_, std::string());
-  if (!read("point_cloud_topic", point_cloud_topic_) || !read("max_range", max_range_) ||
-    !read("padding_offset", padding_) || !read("padding_scale", scale_) ||
-    !read("point_subsample", subsample) || !read("max_update_rate", max_update_rate_) ||
-    !read("filtered_cloud_topic", filtered_cloud_topic_))
+  if (!readRequired(
+      *node_, name_space, "point_cloud_topic",
+      point_cloud_topic_) || !readRequired(*node_, name_space, "max_range", max_range_) ||
+    !readRequired(*node_, name_space, "padding_offset", padding_) || !readRequired(
+      *node_,
+      name_space, "padding_scale", scale_) ||
+    !readRequired(*node_, name_space, "point_subsample", subsample) || !readRequired(
+      *node_,
+      name_space, "max_update_rate", max_update_rate_) ||
+    !readRequired(*node_, name_space, "filtered_cloud_topic", filtered_cloud_topic_))
   {
     return false;
   }
   if (point_cloud_topic_.empty() || !(max_range_ > 0.0) ||
     !std::isfinite(padding_) || !std::isfinite(scale_) || scale_ <= 0.0 ||
-    !std::isfinite(max_update_rate_) || subsample <= 0 || subsample > UINT32_MAX)
+    !std::isfinite(max_update_rate_) || subsample <= 0 || subsample > UINT32_MAX ||
+    output_slots <= 0 || output_slots > std::numeric_limits<int>::max())
   {
     RCLCPP_ERROR(logger_, "Invalid point-cloud updater parameters in '%s'", name_space.c_str());
     return false;
@@ -99,6 +121,7 @@ bool PointCloudOctomapUpdater::setParams(const std::string & name_space)
     return false;
   }
   point_subsample_ = static_cast<unsigned int>(subsample);
+  filtered_cloud_slot_count_ = static_cast<int>(output_slots);
   configured_ = true;
   return true;
 }
@@ -111,10 +134,10 @@ void PointCloudOctomapUpdater::start()
   if (!configured_) {
     throw std::logic_error("configure the SHM OctoMap updater before starting it");
   }
-  tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
   if (!filtered_cloud_topic_.empty()) {
     shm_sensor_transport::ShmPublisherOptions options;
     options.allow_resize = true;
+    options.slot_count = filtered_cloud_slot_count_;
     const auto topic = ns_.empty() ? filtered_cloud_topic_ : ns_ + "/" + filtered_cloud_topic_;
     filtered_cloud_publisher_ =
       std::make_unique<shm_sensor_transport::ShmPointCloud2Publisher>(node_.get(), topic, options);
@@ -132,7 +155,6 @@ void PointCloudOctomapUpdater::start()
     point_cloud_filter_->registerCallback(
       [this](const Cloud::ConstSharedPtr & cloud) {cloudMsgCallback(cloud);});
   }
-  callback_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   shm_sensor_transport::ShmSubscriberOptions options;
   options.qos = rclcpp::SensorDataQoS();
   options.rate_limit_hz = max_update_rate_;
@@ -165,12 +187,9 @@ void PointCloudOctomapUpdater::stop()
     subscriber_->close();
     subscriber_.reset();
   }
-  // Stop TF delivery before destroying the filter or its processing state.
-  tf_listener_.reset();
   point_cloud_filter_.reset();
   std::lock_guard<std::mutex> guard(processing_mutex_);
   filtered_cloud_publisher_.reset();
-  callback_group_.reset();
 }
 
 occupancy_map_monitor::ShapeHandle PointCloudOctomapUpdater::excludeShape(
@@ -209,8 +228,9 @@ bool PointCloudOctomapUpdater::validCloud(const Cloud & cloud)
   std::uint32_t offsets[3]{};
   const char * names[] = {"x", "y", "z"};
   for (int axis = 0; axis < 3; ++axis) {
-    const auto field = std::find_if(cloud.fields.begin(), cloud.fields.end(),
-        [&](const auto & candidate) {return candidate.name == names[axis];});
+    const auto field = std::find_if(
+      cloud.fields.begin(), cloud.fields.end(),
+      [&](const auto & candidate) {return candidate.name == names[axis];});
     if (field == cloud.fields.end() || field->datatype != sensor_msgs::msg::PointField::FLOAT32 ||
       field->count != 1 || field->offset > cloud.point_step || cloud.point_step - field->offset < 4)
     {
